@@ -1,0 +1,207 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>云杉家居 · 智能客服 Demo</title>
+<style>
+  :root {
+    --ink: #1a1a1a;
+    --muted: #8a8a8a;
+    --line: #e8e6e1;
+    --brand: #2f6f4f;
+    --bg: #f6f4ef;
+    --user: #2f6f4f;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; min-height: 100vh; display: flex; align-items: center; justify-content: center;
+    background: var(--bg);
+    font: 15px/1.65 -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+    color: var(--ink);
+  }
+  .panel {
+    width: min(440px, 92vw); height: min(680px, 92vh);
+    background: #fff; border: 1px solid var(--line); border-radius: 18px;
+    display: flex; flex-direction: column; overflow: hidden;
+    box-shadow: 0 24px 60px rgba(40, 35, 25, .12);
+  }
+  header {
+    padding: 16px 18px; border-bottom: 1px solid var(--line);
+    display: flex; align-items: center; gap: 10px;
+  }
+  .dot { width: 9px; height: 9px; border-radius: 50%; background: #3fa76f; box-shadow: 0 0 0 3px rgba(63,167,111,.18); }
+  header h1 { font-size: 15px; margin: 0; font-weight: 600; letter-spacing: .2px; }
+  header .sub { font-size: 12px; color: var(--muted); margin-left: auto; }
+  .messages { flex: 1; overflow-y: auto; padding: 18px; display: flex; flex-direction: column; gap: 12px; }
+  .msg { max-width: 84%; padding: 10px 14px; border-radius: 14px; white-space: pre-wrap; word-break: break-word; }
+  .msg.user { align-self: flex-end; background: var(--user); color: #fff; border-bottom-right-radius: 4px; }
+  .msg.bot { align-self: flex-start; background: #f4f2ed; border-bottom-left-radius: 4px; }
+  .msg.bot.typing::after { content: "▍"; color: var(--brand); animation: blink 1s steps(2) infinite; }
+  @keyframes blink { 50% { opacity: 0; } }
+  .chips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+  .chip {
+    font-size: 11px; color: var(--brand); background: rgba(47,111,79,.08);
+    border: 1px solid rgba(47,111,79,.18); padding: 2px 8px; border-radius: 999px;
+  }
+  .tools { font-size: 11px; color: var(--muted); margin-top: 6px; font-family: ui-monospace, Consolas, monospace; }
+  .composer { border-top: 1px solid var(--line); padding: 12px; display: flex; gap: 8px; background: #fff; }
+  textarea {
+    flex: 1; resize: none; border: 1px solid var(--line); border-radius: 12px;
+    padding: 10px 12px; font: inherit; height: 46px; outline: none; background: #fbfaf7;
+  }
+  textarea:focus { border-color: rgba(47,111,79,.5); background: #fff; }
+  button {
+    width: 64px; border: 0; border-radius: 12px; background: var(--brand); color: #fff;
+    font: inherit; font-weight: 600; cursor: pointer; transition: opacity .15s;
+  }
+  button:disabled { opacity: .45; cursor: not-allowed; }
+  .hint { padding: 0 18px 10px; font-size: 11px; color: var(--muted); }
+</style>
+</head>
+<body>
+<div class="panel">
+  <header>
+    <span class="dot"></span>
+    <h1>云杉家居 · 在线客服</h1>
+    <span class="sub" id="status">连接中…</span>
+  </header>
+  <div class="messages" id="messages">
+    <div class="msg bot">你好，我是云杉家居的客服。商品尺寸、发货时间、退换货、订单物流都可以问我。</div>
+  </div>
+  <div class="composer">
+    <textarea id="input" placeholder="试试：P1001 还有货吗？（Enter 发送，Shift+Enter 换行）"></textarea>
+    <button id="send">发送</button>
+  </div>
+  <div class="hint">SSE 流式返回 · 工具调用与知识库引用会在气泡下方标出</div>
+</div>
+
+<script>
+const state = { sessionId: null, busy: false };
+const $ = (id) => document.getElementById(id);
+const messagesEl = $('messages');
+const inputEl = $('input');
+const sendBtn = $('send');
+
+fetch('/api/health').then(r => r.json()).then(d => {
+  $('status').textContent = d.llm_enabled ? '在线' : '在线（mock）';
+}).catch(() => { $('status').textContent = '离线'; });
+
+function bubble(role) {
+  const el = document.createElement('div');
+  el.className = `msg ${role}`;
+  messagesEl.appendChild(el);
+  messagesEl.scrollTop = messagesEl.scrollHeight;
+  return el;
+}
+
+function renderCitations(el, citations) {
+  if (!citations || !citations.length) return;
+  const wrap = document.createElement('div');
+  wrap.className = 'chips';
+  citations.forEach(c => {
+    const chip = document.createElement('span');
+    chip.className = 'chip';
+    chip.textContent = c.source;
+    chip.title = c.snippet;
+    wrap.appendChild(chip);
+  });
+  el.appendChild(wrap);
+}
+
+function handle(raw) {
+  let event = 'message', data = null;
+  for (const line of raw.split('\n')) {
+    if (line.startsWith('event:')) event = line.slice(6).trim();
+    else if (line.startsWith('data:')) {
+      try { data = JSON.parse(line.slice(5).trim()); } catch { data = {}; }
+    }
+  }
+  if (!data) return;
+  const current = messagesEl.querySelector('.msg.bot.typing');
+
+  if (event === 'open') {
+    state.sessionId = data.session_id;
+  } else if (event === 'meta') {
+    state.citations = data.citations;
+  } else if (event === 'tool') {
+    const line = document.createElement('div');
+    line.className = 'tools';
+    line.textContent = `⚙ 调用 ${data.name}(${JSON.stringify(data.arguments)})`;
+    (current || messagesEl.lastElementChild).appendChild(line);
+  } else if (event === 'delta') {
+    if (current) current.textContent += data.text;
+  } else if (event === 'done') {
+    if (current) {
+      current.classList.remove('typing');
+      renderCitations(current, state.citations);
+    }
+  } else if (event === 'error') {
+    if (current) {
+      current.classList.remove('typing');
+      current.textContent = '出错了：' + data.message;
+    }
+  }
+  messagesEl.scrollTop = messagesEl.scrollHeight;
+}
+
+async function send() {
+  const text = inputEl.value.trim();
+  if (!text || state.busy) return;
+
+  state.busy = true;
+  sendBtn.disabled = true;
+  inputEl.value = '';
+  bubble('user').textContent = text;
+  const botEl = bubble('bot typing');
+
+  try {
+    const resp = await fetch('/api/chat/stream', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ message: text, session_id: state.sessionId }),
+    });
+
+    if (resp.status === 429) {
+      botEl.classList.remove('typing');
+      botEl.textContent = '问得有点快，等一分钟再试～';
+      return;
+    }
+    if (!resp.ok || !resp.body) {
+      botEl.classList.remove('typing');
+      botEl.textContent = '服务暂时不可用（HTTP ' + resp.status + '）';
+      return;
+    }
+
+    const reader = resp.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = '';
+
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      let idx;
+      while ((idx = buffer.indexOf('\n\n')) >= 0) {
+        handle(buffer.slice(0, idx));
+        buffer = buffer.slice(idx + 2);
+      }
+    }
+  } catch (err) {
+    botEl.classList.remove('typing');
+    botEl.textContent = '网络异常：' + err.message;
+  } finally {
+    state.busy = false;
+    sendBtn.disabled = false;
+    inputEl.focus();
+  }
+}
+
+sendBtn.addEventListener('click', send);
+inputEl.addEventListener('keydown', (e) => {
+  if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); send(); }
+});
+inputEl.focus();
+</script>
+</body>
+</html>

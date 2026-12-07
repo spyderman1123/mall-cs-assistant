@@ -1,0 +1,9 @@
+.venv
+venv
+__pycache__
+*.pyc
+.git
+*.log
+vercel-token.txt
+vercel-login*.log
+.env
